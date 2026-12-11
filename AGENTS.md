@@ -20,7 +20,7 @@ Layout of a skill directory:
 - `scripts/`: executable tools shipped with the skill.
 - `references/`: longer documents read on demand (e.g. an API cheatsheet), pointed to from `SKILL.md` so the main file stays short.
 
-When adding or renaming a skill, update the skill table in `README.md`. Documentation (`SKILL.md`, `references/`, README) is written in Chinese; messages and errors printed by scripts are in English.
+When adding or renaming a skill, update the skill table in `README.md`. `README.md` is in English. The skill documentation (`SKILL.md`, `references/`) is in Chinese. Messages and errors printed by scripts are in English.
 
 `.gitignore` excludes `*.p8` and `*.pem` (private keys) and `*-workspace/` (working directories created by skill-creator evals).
 

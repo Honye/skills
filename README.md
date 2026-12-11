@@ -1,36 +1,36 @@
 # Skills
 
-个人维护的 [Agent Skills](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview) 合集，适用于 Claude Code 等支持 `SKILL.md` 的 Agent。
+A personal collection of [Agent Skills](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview) for Claude Code and other agents that support `SKILL.md`.
 
-## 技能列表
+## Skills
 
-| 技能 | 说明 |
+| Skill | Description |
 |---|---|
-| [app-store-connect-api](skills/app-store-connect-api/) | 用 App Store Connect API 管理 App（TestFlight、版本元数据、提交审核、评论、销售报告）；安全管理多个开发者组织的 API Key，按 Xcode 工程的 `DEVELOPMENT_TEAM` 自动选择组织 |
+| [app-store-connect-api](skills/app-store-connect-api/) | Manage apps through the App Store Connect API (TestFlight, version metadata, review submission, customer reviews, sales reports). Securely stores API keys for multiple developer organizations and picks the right one from the Xcode project's `DEVELOPMENT_TEAM` |
 
-## 安装
+## Installation
 
-用 [skills](https://github.com/vercel-labs/skills) CLI 安装：
+Install with the [skills](https://github.com/vercel-labs/skills) CLI:
 
 ```bash
-# 查看仓库里有哪些技能
+# List the skills in this repository
 npx skills add Honye/skills --list
 
-# 安装指定技能到当前项目
+# Install a skill into the current project
 npx skills add Honye/skills --skill app-store-connect-api
 
-# 安装到个人全局（所有项目可用）
+# Install globally (available in every project)
 npx skills add Honye/skills --skill app-store-connect-api -g
 
-# 之后更新
+# Update later
 npx skills update
 ```
 
-也可以手动把技能目录复制到 `~/.claude/skills/`（个人全局）或项目的 `.claude/skills/`（仅该项目）：
+Or copy a skill directory by hand into `~/.claude/skills/` (global) or a project's `.claude/skills/` (that project only):
 
 ```bash
 git clone https://github.com/Honye/skills.git /tmp/skills
 cp -R /tmp/skills/skills/app-store-connect-api ~/.claude/skills/
 ```
 
-之后在 Claude Code 里直接描述需求即可，例如「帮我配置 App Store Connect API」「看下这个 App 最新的 TestFlight 构建」。各技能的依赖与用法见其目录下的 `SKILL.md`。
+Then just describe what you want in Claude Code, e.g. "set up the App Store Connect API" or "show the latest TestFlight build for this app". See each skill's `SKILL.md` for its dependencies and usage.
