@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""asc-token <profile|auto> — print a short-lived (<=20 min) App Store Connect API JWT.
+
+Profile: $ASC_HOME/profiles/<profile>.json (default ASC_HOME=~/.appstoreconnect), e.g.
+  {"key_id": "ABC123DEFG", "issuer_id": "<uuid>", "team_id": "TEAMID1234",
+   "key_filepath": "~/.appstoreconnect/private_keys/AuthKey_ABC123DEFG.p8"}
+Individual API keys: set "individual": true and omit issuer_id.
+Signs ES256 with openssl; Python standard library only.
+"""
+import base64, json, os, subprocess, sys, time
+
+BASE = os.path.expanduser(os.environ.get("ASC_HOME", "~/.appstoreconnect"))
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+def b64url(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def der_to_raw(sig):
+    # ECDSA DER (30 len 02 rlen r 02 slen s) -> JOSE r||s, 32 bytes each
+    i = 2 if sig[1] < 0x80 else 2 + (sig[1] & 0x7F)
+    out = b""
+    for _ in range(2):
+        assert sig[i] == 0x02, "unexpected signature encoding"
+        n = sig[i + 1]; v = sig[i + 2:i + 2 + n]; i += 2 + n
+        out += v.lstrip(b"\x00").rjust(32, b"\x00")
+    return out
+
+def list_profiles():
+    d = f"{BASE}/profiles"
+    return sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json") and not f.startswith("_")) if os.path.isdir(d) else []
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        sys.exit(f"usage: asc-token <profile|auto>\nprofiles: {', '.join(list_profiles()) or '(none)'}")
+    name = sys.argv[1]
+    if name == "auto":
+        r = subprocess.run([os.path.join(HERE, "asc-profile")], capture_output=True, text=True)
+        if r.returncode: sys.exit(r.stderr.strip())
+        name = r.stdout.strip()
+    path = f"{BASE}/profiles/{name}.json"
+    if not os.path.exists(path):
+        sys.exit(f"asc-token: no profile '{name}' ({path}); known: {', '.join(list_profiles()) or '(none)'}")
+    p = json.load(open(path))
+    individual = bool(p.get("individual"))
+    key_id, issuer = p.get("key_id", ""), p.get("issuer_id", "")
+    key_path = os.path.expanduser(p.get("key_filepath") or f"{BASE}/private_keys/AuthKey_{key_id}.p8")
+    if not key_id or (not individual and not issuer) or "REPLACE" in key_id + issuer:
+        sys.exit(f"asc-token: fill key_id / issuer_id in {path}")
+    if not os.path.exists(key_path):
+        sys.exit(f"asc-token: private key not found: {key_path}")
+    now = int(time.time())
+    ttl = max(60, min(int(p.get("duration", 1200)), 1200))  # Apple max is 20 min
+    header = {"alg": "ES256", "kid": key_id, "typ": "JWT"}
+    payload = {"iat": now, "exp": now + ttl, "aud": "appstoreconnect-v1"}
+    payload.update({"sub": "user"} if individual else {"iss": issuer})
+    signing_input = f"{b64url(json.dumps(header, separators=(',', ':')).encode())}." \
+                    f"{b64url(json.dumps(payload, separators=(',', ':')).encode())}"
+    r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path],
+                       input=signing_input.encode(), capture_output=True)
+    if r.returncode: sys.exit(f"asc-token: openssl failed: {r.stderr.decode().strip()}")
+    print(f"{signing_input}.{b64url(der_to_raw(r.stdout))}")
+
+if __name__ == "__main__":
+    main()

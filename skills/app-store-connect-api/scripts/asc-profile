@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""asc-profile [--explain] [--check] [dir]
+Decide which App Store Connect profile a project belongs to. Prints the profile name.
+
+Order: $ASC_PROFILE  >  nearest .asc-profile file (walking up)  >
+       DEVELOPMENT_TEAM in *.xcodeproj / *.xcconfig, matched to profile "team_id".
+Walks up from dir (default: cwd) and uses the first level that has any of these.
+Never guesses: no match or several matching profiles -> exit 1 with the reason.
+  --explain  print how it decided (stderr)
+  --check    also verify the project's bundle IDs exist in that org via the API
+"""
+import glob, json, os, re, subprocess, sys
+
+BASE = os.path.expanduser(os.environ.get("ASC_HOME", "~/.appstoreconnect"))
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+SKIP = {"Pods", "node_modules", ".symlinks", "build", "DerivedData", ".git", "Carthage", ".build"}
+MAX_DEPTH = 3
+
+def die(msg): sys.exit(f"asc-profile: {msg}")
+
+def load_profiles():
+    out = {}
+    for f in sorted(glob.glob(f"{BASE}/profiles/*.json")):
+        name = os.path.basename(f)[:-5]
+        if name.startswith("_"): continue
+        t = json.load(open(f)).get("team_id") or []  # string or list
+        out[name] = {t} if isinstance(t, str) else set(t)
+    return out
+
+def project_files(root):
+    hits = []
+    root_depth = root.rstrip("/").count("/")
+    for d, dirs, files in os.walk(root):
+        depth = d.rstrip("/").count("/") - root_depth
+        dirs[:] = [x for x in dirs if x not in SKIP and not (x.startswith(".") and x != ".")]
+        if d.endswith(".xcodeproj"):
+            if "project.pbxproj" in files: hits.append(os.path.join(d, "project.pbxproj"))
+            dirs[:] = []; continue
+        hits += [os.path.join(d, f) for f in files if f.endswith(".xcconfig")]
+        if depth >= MAX_DEPTH: dirs[:] = []
+    return hits
+
+def scan(files):
+    teams, bundles = {}, set()
+    for f in files:
+        txt = open(f, errors="ignore").read()
+        for t in re.findall(r'DEVELOPMENT_TEAM\s*=\s*"?([A-Z0-9]{10})"?', txt):
+            teams.setdefault(t, set()).add(f)
+        for b in re.findall(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([A-Za-z0-9.\-]+)"?\s*;', txt):
+            bundles.add(b)
+    return teams, bundles
+
+def resolve(start):
+    profiles = load_profiles()
+    env = os.environ.get("ASC_PROFILE")
+    if env:
+        if env not in profiles: die(f"ASC_PROFILE={env} has no profile file")
+        return env, f"ASC_PROFILE={env}", set()
+    d = os.path.abspath(start)
+    while True:
+        marker = os.path.join(d, ".asc-profile")
+        if os.path.isfile(marker):
+            name = open(marker).read().strip()
+            if name not in profiles: die(f"{marker} names unknown profile '{name}'")
+            _, bundles = scan(project_files(d))
+            return name, f"from {marker}", bundles
+        files = project_files(d)
+        teams, bundles = scan(files)
+        if teams:
+            per_file = {}
+            for t, fs in teams.items():
+                for x in fs: per_file.setdefault(x, set()).add(t)
+            if len({frozenset(v) for v in per_file.values()}) > 1:
+                die(f"{d}: contains several Xcode projects/configs with different teams "
+                    f"({', '.join(sorted(teams))}); cd into one project, or write the profile into {d}/.asc-profile")
+            matched = {p for p, ts in profiles.items() if ts & teams.keys()}
+            unmapped = sorted(t for t in teams if not any(t in ts for ts in profiles.values()))
+            where = "; ".join(f"{t} ({len(fs)} file(s))" for t, fs in sorted(teams.items()))
+            if len(matched) == 1:
+                p = matched.pop()
+                note = f"DEVELOPMENT_TEAM in {d}: {where} -> {p}"
+                if unmapped: note += f"  [ignored, no profile: {', '.join(unmapped)}]"
+                return p, note, bundles
+            if not matched:
+                die(f"{d}: DEVELOPMENT_TEAM {', '.join(sorted(teams))} matches no profile "
+                    f"(known: {', '.join(f'{p}={sorted(t)}' for p, t in profiles.items())}). "
+                    f"Add the team_id to a profile, or write the profile name into {d}/.asc-profile")
+            die(f"{d}: ambiguous, teams map to several profiles {sorted(matched)} ({where}). "
+                f"Write the intended profile into {d}/.asc-profile")
+        if d in (HOME, "/"): break
+        d = os.path.dirname(d)
+    die(f"no .asc-profile or Xcode project with DEVELOPMENT_TEAM found from {os.path.abspath(start)} up to ~. "
+        f"Set ASC_PROFILE or create .asc-profile")
+
+def check(profile, bundles):
+    bundles = {b for b in bundles if "$" not in b}
+    if not bundles:
+        print("check: no literal PRODUCT_BUNDLE_IDENTIFIER found, skipped", file=sys.stderr); return
+    out = subprocess.run([os.path.join(HERE, "asc-api"), profile, "GET", "/v1/apps?limit=200&fields[apps]=bundleId"],
+                         capture_output=True, text=True, check=True).stdout
+    data = json.loads(out)
+    if "errors" in data: die(f"check: API error {data['errors']}")
+    known = {a["attributes"]["bundleId"] for a in data["data"]}
+    hit = sorted(bundles & known)
+    print(f"check: in {profile}: {', '.join(hit) or '(none)'}", file=sys.stderr)
+    print(f"check: not in {profile} (extensions/dev variants are normal): "
+          f"{', '.join(sorted(bundles - known)) or '(none)'}", file=sys.stderr)
+    if not hit: die(f"check FAILED: none of this project's bundle IDs exist in {profile}")
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args: print(__doc__); return
+    explain, do_check = "--explain" in args, "--check" in args
+    rest = [a for a in args if not a.startswith("--")]
+    profile, why, bundles = resolve(rest[0] if rest else ".")
+    if explain or do_check: print(f"asc-profile: {why}", file=sys.stderr)
+    if do_check: check(profile, bundles)
+    print(profile)
+
+if __name__ == "__main__":
+    main()

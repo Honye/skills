@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# asc-api <profile|auto> <METHOD> <path> [curl args...]
+#   asc-api auto GET '/v1/apps?fields[apps]=name,bundleId'
+#   asc-api acme PATCH /v1/appStoreVersionLocalizations/ID -d @body.json
+# <path> may also be a full https://api.appstoreconnect.apple.com/... URL (e.g. links.next).
+set -euo pipefail
+HERE=$(dirname "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")
+[ $# -ge 3 ] || { echo "usage: asc-api <profile|auto> <METHOD> <path> [curl args...]" >&2; exit 2; }
+profile=$1 method=$2 path=$3; shift 3
+if [ "$profile" = auto ]; then
+  profile=$("$HERE/asc-profile") || exit 1
+  echo "asc-api: using profile $profile" >&2
+fi
+token=$("$HERE/asc-token" "$profile")
+case "$path" in https://*) url=$path ;; *) url="https://api.appstoreconnect.apple.com${path}" ;; esac
+# --globoff: keep fields[apps]=... brackets literal
+exec curl -sS --globoff -X "$method" "$url" \
+  -H "Authorization: Bearer $token" -H "Content-Type: application/json" "$@"

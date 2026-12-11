@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""asc-setup — manage App Store Connect API profiles (one per developer team/org).
+
+  asc-setup init                        create $ASC_HOME layout with safe permissions
+  asc-setup add <name> --p8 <path> [--key-id K] [--issuer-id UUID] [--team-id T ...]
+                [--individual] [--force]
+                                        copy the .p8 into private_keys (600) and write the profile;
+                                        key id is taken from AuthKey_<KEYID>.p8 if omitted
+  asc-setup list                        show profiles (no secrets)
+  asc-setup doctor [--offline]          check permissions, then call GET /v1/apps for each profile
+ASC_HOME defaults to ~/.appstoreconnect.
+"""
+import argparse, glob, json, os, re, shutil, stat, subprocess, sys
+
+BASE = os.path.expanduser(os.environ.get("ASC_HOME", "~/.appstoreconnect"))
+HERE = os.path.dirname(os.path.realpath(__file__))
+PROFILES, KEYS = f"{BASE}/profiles", f"{BASE}/private_keys"
+
+def mode(p): return stat.S_IMODE(os.stat(p).st_mode)
+
+def init(_=None, quiet=False):
+    for d in (BASE, PROFILES, KEYS):
+        os.makedirs(d, exist_ok=True); os.chmod(d, 0o700)
+    for f in glob.glob(f"{KEYS}/*.p8") + glob.glob(f"{PROFILES}/*.json"):
+        os.chmod(f, 0o600)
+    if not quiet: print(f"ok: {BASE} (dirs 700, keys/profiles 600)")
+
+def add(a):
+    init(quiet=True)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", a.name): sys.exit("asc-setup: profile name may only contain letters, digits, . _ -")
+    src = os.path.expanduser(a.p8)
+    if not os.path.isfile(src): sys.exit(f"asc-setup: no such file {src}")
+    key_id = a.key_id
+    if not key_id:
+        m = re.search(r"AuthKey_([A-Z0-9]+)\.p8$", src)
+        if not m: sys.exit("asc-setup: cannot infer key id from filename; pass --key-id")
+        key_id = m.group(1)
+    if not a.individual and not a.issuer_id:
+        sys.exit("asc-setup: team keys need --issuer-id (Users and Access > Integrations > App Store Connect API)")
+    if "BEGIN PRIVATE KEY" not in open(src, errors="ignore").read(200):
+        sys.exit(f"asc-setup: {src} does not look like a .p8 private key")
+    prof = f"{PROFILES}/{a.name}.json"
+    if os.path.exists(prof) and not a.force: sys.exit(f"asc-setup: {prof} exists (use --force to overwrite)")
+    dst = f"{KEYS}/AuthKey_{key_id}.p8"
+    if os.path.realpath(src) != os.path.realpath(dst):
+        if os.path.exists(dst) and open(dst).read() != open(src).read():
+            sys.exit(f"asc-setup: {dst} exists with different content")
+        shutil.copyfile(src, dst)
+    os.chmod(dst, 0o600)
+    teams = a.team_id or []
+    data = {"key_id": key_id, "issuer_id": a.issuer_id or "",
+            "team_id": teams[0] if len(teams) == 1 else teams,
+            "key_filepath": dst, "duration": 1200, "in_house": False}
+    if a.individual: data["individual"] = True
+    with open(prof, "w") as f: json.dump(data, f, indent=2); f.write("\n")
+    os.chmod(prof, 0o600)
+    print(f"ok: profile '{a.name}' -> {prof}\n    key copied to {dst} (600)")
+    if os.path.realpath(src) != os.path.realpath(dst):
+        print(f"    you can now delete the original: {src}")
+    if not teams: print("    note: no --team-id, so 'auto' detection cannot pick this profile")
+
+def profiles():
+    return [(os.path.basename(f)[:-5], json.load(open(f))) for f in sorted(glob.glob(f"{PROFILES}/*.json"))
+            if not os.path.basename(f).startswith("_")]
+
+def keyfile(p): return os.path.expanduser(p.get("key_filepath") or f"{KEYS}/AuthKey_{p.get('key_id')}.p8")
+
+def list_(_):
+    rows = profiles()
+    if not rows: print(f"no profiles in {PROFILES}  (asc-setup add ...)"); return
+    for name, p in rows:
+        t = p.get("team_id"); t = ",".join(t) if isinstance(t, list) else (t or "-")
+        iss = "individual" if p.get("individual") else ((p.get("issuer_id") or "-")[:8] + "…")
+        k = keyfile(p); ks = "missing" if not os.path.exists(k) else ("ok" if mode(k) == 0o600 else f"perm {oct(mode(k))}")
+        print(f"{name:<14} key={p.get('key_id','-'):<12} team={t:<12} issuer={iss:<12} p8={ks}")
+
+def doctor(a):
+    bad = 0
+    def warn(msg):
+        nonlocal bad; bad += 1; print("WARN", msg)
+    for d in (BASE, KEYS):
+        if not os.path.isdir(d): warn(f"{d} missing (asc-setup init)")
+        elif mode(d) & 0o077: warn(f"{d} is {oct(mode(d))}, should be 700 (asc-setup init)")
+    for k in glob.glob(f"{KEYS}/*.p8"):
+        if mode(k) & 0o077: warn(f"{k} is {oct(mode(k))}, should be 600 (asc-setup init)")
+    if not shutil.which("openssl"): warn("openssl not found")
+    for tool in ("asc-api", "asc-token", "asc-profile"):
+        if not shutil.which(tool): warn(f"{tool} not on PATH (re-run install.sh, check ~/.local/bin is in PATH)")
+    rows = profiles()
+    if not rows: warn("no profiles yet (asc-setup add ...)")
+    for name, p in rows:
+        if not os.path.exists(keyfile(p)): warn(f"{name}: key file missing {keyfile(p)}"); continue
+        r = subprocess.run([os.path.join(HERE, "asc-token"), name], capture_output=True, text=True)
+        if r.returncode: warn(f"{name}: {r.stderr.strip()}"); continue
+        if a.offline: print(f"ok   {name}: token signed"); continue
+        r = subprocess.run([os.path.join(HERE, "asc-api"), name, "GET", "/v1/apps?limit=200&fields[apps]=bundleId"],
+                           capture_output=True, text=True)
+        try: d = json.loads(r.stdout)
+        except ValueError: warn(f"{name}: no JSON from API ({(r.stderr or r.stdout).strip()[:200]})"); continue
+        if "errors" in d:
+            e = d["errors"][0]; warn(f"{name}: HTTP {e.get('status')} {e.get('code')} {e.get('detail','')}")
+        else:
+            print(f"ok   {name}: API reachable, {len(d.get('data', []))} app(s) visible")
+    print("all good" if not bad else f"{bad} warning(s)")
+    sys.exit(1 if bad else 0)
+
+def main():
+    ap = argparse.ArgumentParser(prog="asc-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("init").set_defaults(fn=init)
+    p = sp.add_parser("add"); p.set_defaults(fn=add)
+    p.add_argument("name"); p.add_argument("--p8", required=True); p.add_argument("--key-id")
+    p.add_argument("--issuer-id"); p.add_argument("--team-id", action="append")
+    p.add_argument("--individual", action="store_true"); p.add_argument("--force", action="store_true")
+    sp.add_parser("list").set_defaults(fn=list_)
+    p = sp.add_parser("doctor"); p.set_defaults(fn=doctor); p.add_argument("--offline", action="store_true")
+    a = ap.parse_args(); a.fn(a)
+
+if __name__ == "__main__":
+    main()
